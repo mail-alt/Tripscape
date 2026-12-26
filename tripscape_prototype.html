@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#090812">
+<title>TRIPSCAPE — Audio Visualizer Prototype</title>
+<style>
+:root{color-scheme:dark;--bg:#090812;--panel:#171526;--muted:#aaa6c2;--accent:#b78cff}
+*{box-sizing:border-box}
+body{margin:0;background:radial-gradient(ellipse at 50% 0%,#21153a 0%,var(--bg) 58%);color:#f5f1ff;font:15px system-ui,-apple-system,sans-serif;min-height:100vh}
+main{max-width:900px;margin:auto;padding:20px 16px 36px}
+header{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px}
+h1{font-size:21px;letter-spacing:.16em;margin:0;font-weight:800}
+#status{font-size:12px;color:var(--muted)}
+.stage{position:relative;overflow:hidden;border:1px solid #39304f;border-radius:18px;background:#05040b;aspect-ratio:16/10;min-height:260px;box-shadow:0 16px 60px #0008}
+canvas{width:100%;height:100%;display:block}
+.overlay{position:absolute;inset:auto 12px 12px;display:flex;justify-content:space-between;gap:8px;pointer-events:none;color:#e8dcff;font-size:11px;text-shadow:0 1px 5px #000}
+.controls{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:14px}
+button,select{font:inherit;color:#fff;background:#211d32;border:1px solid #48405f;border-radius:12px;padding:13px 14px}
+button.primary{background:linear-gradient(120deg,#7147b9,#a34e9d);border:0;font-weight:750}
+button:disabled{opacity:.5}
+.panel{background:#151323;border:1px solid #302a43;border-radius:14px;padding:14px;margin-top:12px}
+.row{display:flex;justify-content:space-between;align-items:center;gap:12px;margin:9px 0}
+label{color:#d8d1e8;font-size:13px}
+output{color:#c9aaff;font-variant-numeric:tabular-nums;font-size:12px}
+input[type=range]{width:100%;accent-color:#bd8bff}
+small,.hint{color:var(--muted);line-height:1.45}
+.meters{display:grid;grid-template-columns:repeat(4,1fr);gap:7px;margin-top:12px}
+.meter{background:#211d32;border-radius:9px;padding:8px;text-align:center}
+.meter b{display:block;font-size:17px;font-variant-numeric:tabular-nums}
+.meter span{font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em}
+@media(max-width:520px){main{padding:14px 12px 28px}.stage{min-height:230px}.controls{grid-template-columns:1fr 1fr}.meters{gap:5px}.meter{padding:7px 3px}}
+</style>
+</head>
+<body>
+<main>
+<header><h1>TRIPSCAPE</h1><div id="status">READY · MIC OFF</div></header>
+<div class="stage">
+  <canvas id="visual"></canvas>
+  <div class="overlay"><span>LIVE GENERATIVE VISUALS</span><span id="modeLabel">EVOLVING FIELD</span></div>
+</div>
+<div class="controls">
+  <button class="primary" id="start">Start microphone</button>
+  <button id="randomize">Evolve scene</button>
+</div>
+<div class="panel">
+  <div class="row"><label for="intensity">Audio reactivity</label><output id="intensityOut">70%</output></div>
+  <input id="intensity" type="range" min="0" max="100" value="70">
+  <div class="row"><label for="motion">Evolution speed</label><output id="motionOut">55%</output></div>
+  <input id="motion" type="range" min="0" max="100" value="55">
+  <div class="row"><label for="complexity">Visual complexity</label><output id="complexityOut">65%</output></div>
+  <input id="complexity" type="range" min="10" max="100" value="65">
+  <div class="row"><label for="palette">Colour atmosphere</label>
+    <select id="palette"><option value="cosmic">Cosmic</option><option value="acid">Acid</option><option value="ember">Ember</option><option value="ice">Ultraviolet ice</option></select>
+  </div>
+  <div class="meters">
+    <div class="meter"><b id="bass">0</b><span>Bass</span></div>
+    <div class="meter"><b id="mid">0</b><span>Mids</span></div>
+    <div class="meter"><b id="high">0</b><span>Treble</span></div>
+    <div class="meter"><b id="energy">0</b><span>Energy</span></div>
+  </div>
+</div>
+<p id="diagnostic" class="hint">Tap Start microphone to check browser permissions.</p><p class="hint">Prototype 01. Allow microphone access, play music nearby, and use headphones only if the phone microphone can still hear the room. For iPhone Safari, this page must be opened from a secure HTTPS address. Keep the page in the foreground while testing.</p>
+</main>
+<script>
+(() => {
+ const canvas=document.getElementById('visual'),ctx=canvas.getContext('2d',{alpha:false});
+ const $=id=>document.getElementById(id);
+ let w=0,h=0,dpr=1,audioCtx=null,analyser=null,data=null,stream=null,active=false;
+ let bass=0,mid=0,high=0,energy=0,sceneSeed=Math.random()*1000,sceneHue=Math.random()*360,lastEvolve=0;
+ const palettes={cosmic:[270,195,320,35],acid:[95,145,285,45],ember:[5,28,330,55],ice:[190,220,275,145]};
+ const smooth=(a,b,t)=>a+(b-a)*t;
+ function resize(){
+   const r=canvas.getBoundingClientRect();dpr=Math.min(devicePixelRatio||1,1.8);
+   w=Math.max(1,Math.floor(r.width*dpr));h=Math.max(1,Math.floor(r.height*dpr));
+   canvas.width=w;canvas.height=h;
+ }
+ new ResizeObserver(resize).observe(canvas);resize();
+ function average(lo,hi){
+   if(!data)return 0;let s=0,n=0;
+   for(let i=lo;i<Math.min(hi,data.length);i++){s+=data[i];n++}
+   return n?s/n/255:0;
+ }
+ async function start(){
+   $('status').textContent='CHECKING MICROPHONE…';
+   $('diagnostic').textContent='Button works. Checking microphone support and permissions…';
+   $('start').disabled=true;
+   try{
+     if(!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia){
+       throw new Error('Microphone API unavailable. Open this page in Safari from an HTTPS website, not a file preview or in-app browser.');
+     }
+     if(!window.isSecureContext){
+       throw new Error('This page is not in a secure context. iPhone microphone access needs HTTPS (or localhost).');
+     }
+     stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false},video:false});
+     audioCtx=new (window.AudioContext||window.webkitAudioContext)();
+     await audioCtx.resume();
+     const src=audioCtx.createMediaStreamSource(stream);analyser=audioCtx.createAnalyser();
+     analyser.fftSize=2048;analyser.smoothingTimeConstant=.78;src.connect(analyser);
+     data=new Uint8Array(analyser.frequencyBinCount);active=true;
+     $('status').textContent='LISTENING · MIC ON';
+     $('diagnostic').textContent='Microphone connected. Play music near your phone. If the meters stay near zero, check the phone microphone and input volume.';
+     $('start').textContent='Stop microphone';
+   }catch(e){
+     $('status').textContent='MIC UNAVAILABLE';
+     $('diagnostic').textContent='Could not start microphone: '+(e.message||e.name||'Unknown error')+' Check Safari → Settings for this website → Microphone, then reload.';
+     if(stream){stream.getTracks().forEach(t=>t.stop());stream=null;}
+   }finally{$('start').disabled=false;}
+ }
+ function stop(){
+   if(stream)stream.getTracks().forEach(t=>t.stop());
+   if(audioCtx)audioCtx.close();stream=null;audioCtx=null;analyser=null;data=null;active=false;
+   bass=mid=high=energy=0;$('status').textContent='READY · MIC OFF';$('start').textContent='Start microphone';
+ }
+ $('start').addEventListener('click',()=>active?stop():start());
+ $('randomize').addEventListener('click',()=>{sceneSeed=Math.random()*1000;sceneHue=Math.random()*360;lastEvolve=performance.now();$('modeLabel').textContent=['FRACTAL BLOOM','LIQUID KALEIDOSCOPE','CHROMATIC TUNNEL','PARTICLE DREAM'][Math.floor(Math.random()*4)]});
+ ['intensity','motion','complexity'].forEach(id=>$(id).addEventListener('input',()=>$(id+'Out').textContent=$(id).value+'%'));
+ function draw(t){
+   requestAnimationFrame(draw);
+   if(analyser&&data){
+     analyser.getByteFrequencyData(data);
+     const b=average(1,12),m=average(12,75),hi=average(75,260),en=average(1,260);
+     bass=smooth(bass,b,.28);mid=smooth(mid,m,.22);high=smooth(high,hi,.22);energy=smooth(energy,en,.18);
+   }else{bass=smooth(bass,0,.06);mid=smooth(mid,0,.06);high=smooth(high,0,.06);energy=smooth(energy,0,.06)}
+   $('bass').textContent=Math.round(bass*100);$('mid').textContent=Math.round(mid*100);$('high').textContent=Math.round(high*100);$('energy').textContent=Math.round(energy*100);
+   const intensity=+$('intensity').value/100, speed=+$('motion').value/100, complexity=+$('complexity').value/100;
+   const beat=bass*intensity, pulse=1+beat*.38+Math.sin(t*.0007)*.035;
+   const cx=w/2,cy=h/2,base=Math.min(w,h)*.34;
+   const pal=palettes[$('palette').value];
+   const time=t*.00012*(.2+speed);
+   const hue=sceneHue+time*80+mid*65;
+   ctx.fillStyle='rgba(5,4,12,0.22)';ctx.fillRect(0,0,w,h);
+   ctx.save();ctx.translate(cx,cy);
+   const layers=5+Math.round(complexity*9);
+   for(let layer=layers;layer>=0;layer--){
+     const f=layer/(layers+1),rot=time*(layer%2?1:-.7)+sceneSeed*.01+high*.5;
+     const radius=base*(.17+f*.94)*pulse*(1+Math.sin(time*2+layer+sceneSeed)*.08);
+     const sides=6+(layer%5)*2;
+     ctx.save();ctx.rotate(rot);
+     ctx.beginPath();
+     for(let i=0;i<=sides*4;i++){
+       const a=i/(sides*4)*Math.PI*2;
+       const wave=Math.sin(a*sides+time*5+layer)*(.08+mid*.17)+Math.cos(a*(sides/2)+time*3)*(.04+high*.12);
+       const rr=radius*(1+wave+beat*.18);
+       const x=Math.cos(a)*rr,y=Math.sin(a)*rr;
+       if(i===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);
+     }
+     ctx.closePath();
+     const ph=pal[layer%pal.length]+hue*.12;
+     ctx.strokeStyle=`hsla(${ph},100%,${48+energy*25}%,${.16+f*.3})`;
+     ctx.lineWidth=(1+dpr*1.1)*(1+high*2);ctx.shadowBlur=12*dpr;ctx.shadowColor=`hsla(${ph},100%,60%,.7)`;
+     ctx.stroke();ctx.restore();
+   }
+   const count=Math.floor(35+complexity*100);
+   for(let i=0;i<count;i++){
+     const a=i*2.39996+time*(.5+(i%7)*.07),r=(base*(.2+((i*37+sceneSeed)%100)/100*.9))*pulse;
+     const x=Math.cos(a)*r,y=Math.sin(a)*r;
+     const size=(.7+(i%4)*.5+high*3)*dpr;
+     ctx.fillStyle=`hsla(${pal[i%4]+hue*.18},100%,${55+high*25}%,${.28+energy*.5})`;
+     ctx.beginPath();ctx.arc(x,y,size,0,Math.PI*2);ctx.fill();
+   }
+   // Soft central glow
+   const glow=ctx.createRadialGradient(0,0,0,0,0,base*.8);
+   glow.addColorStop(0,`hsla(${hue%360},100%,60%,${.12+beat*.2})`);glow.addColorStop(1,'rgba(0,0,0,0)');
+   ctx.fillStyle=glow;ctx.beginPath();ctx.arc(0,0,base*.8,0,Math.PI*2);ctx.fill();
+   ctx.restore();
+   // Slow autonomous evolution changes the scene without requiring a button press.
+   if(t-lastEvolve>18000){sceneSeed+=.7;sceneHue=(sceneHue+35+Math.random()*65)%360;lastEvolve=t;}
+ }
+ requestAnimationFrame(draw);
+})();
+</script>
+</body>
+</html>
